@@ -189,8 +189,14 @@ func (e *EmailSender) Connect() error {
 
 	if e.isSecure() {
 		err = e.connectWithSSL()
-	} else {
+	} else if e.Port == "25" || e.Port == "587" {
+		// 25 stays plaintext and 587 stays STARTTLS.
 		err = e.connectPlain()
+	} else {
+		// Other ports, including implicit TLS on 2465, are not distinguishable
+		// by the port number. smtp.Dial would wait forever for a plaintext 220
+		// while the server waits for a ClientHello.
+		err = e.connectImplicitOrPlain()
 	}
 
 	if err != nil {
@@ -203,9 +209,19 @@ func (e *EmailSender) Connect() error {
 	return nil
 }
 
+// smtpConnectTimeout bounds dial, TLS handshake, greeting, STARTTLS, and AUTH.
+// smtpPlainBannerProbe is how long a non-standard port waits for a plaintext
+// banner before using implicit TLS. Implicit TLS servers send nothing until
+// the client speaks.
+const (
+	smtpConnectTimeout   = 10 * time.Second
+	smtpPlainBannerProbe = 1 * time.Second
+)
+
 // connectWithSSL establishes a secure SMTP connection
 func (e *EmailSender) connectWithSSL() error {
-	conn, err := tls.Dial("tcp", net.JoinHostPort(e.Host, e.Port), &tls.Config{
+	dialer := &net.Dialer{Timeout: smtpConnectTimeout}
+	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(e.Host, e.Port), &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: true,
 		ServerName:         e.SNI,
@@ -213,10 +229,16 @@ func (e *EmailSender) connectWithSSL() error {
 	if err != nil {
 		return fmt.Errorf("TLS dial: %w", err)
 	}
+	if err = conn.SetDeadline(time.Now().Add(smtpConnectTimeout)); err != nil {
+		conn.Close()
+		return fmt.Errorf("TLS dial: %w", err)
+	}
+	// Clear the deadline after setup so a later send is not cut off.
+	defer conn.SetDeadline(time.Time{})
 
 	client, err := smtp.NewClient(conn, e.Host)
 	if err != nil {
-		conn.Close()
+		// NewClient already closes conn when the greeting fails.
 		return fmt.Errorf("new SMTP client: %w", err)
 	}
 
@@ -231,9 +253,22 @@ func (e *EmailSender) connectWithSSL() error {
 	return nil
 }
 
-// connectPlain establishes a plain SMTP connection
+// connectPlain establishes a plain SMTP connection.
+// Port 587 still upgrades with STARTTLS. Port 25 still uses the local auth.
 func (e *EmailSender) connectPlain() error {
-	client, err := smtp.Dial(net.JoinHostPort(e.Host, e.Port))
+	dialer := &net.Dialer{Timeout: smtpConnectTimeout}
+	conn, err := dialer.Dial("tcp", net.JoinHostPort(e.Host, e.Port))
+	if err != nil {
+		return fmt.Errorf("SMTP dial: %w", err)
+	}
+	if err = conn.SetDeadline(time.Now().Add(smtpConnectTimeout)); err != nil {
+		conn.Close()
+		return fmt.Errorf("SMTP dial: %w", err)
+	}
+	// Clear the deadline after setup so a later send is not cut off.
+	defer conn.SetDeadline(time.Time{})
+
+	client, err := smtp.NewClient(conn, e.Host)
 	if err != nil {
 		return fmt.Errorf("SMTP dial: %w", err)
 	}
@@ -265,6 +300,45 @@ func (e *EmailSender) connectPlain() error {
 
 	e.client = client
 	return nil
+}
+
+// connectImplicitOrPlain serves ports other than 25, 465, and 587.
+// A plaintext banner means the old plaintext path. Silence, or a TLS
+// record, means implicit TLS, which is what port 2465 relays speak.
+// A slow plaintext peer can miss the short probe; TLS then fails because
+// the banner is not a handshake, and we fall back to plaintext.
+func (e *EmailSender) connectImplicitOrPlain() error {
+	dialer := &net.Dialer{Timeout: smtpConnectTimeout}
+	conn, err := dialer.Dial("tcp", net.JoinHostPort(e.Host, e.Port))
+	if err != nil {
+		return fmt.Errorf("SMTP dial: %w", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(smtpPlainBannerProbe))
+	var first [1]byte
+	n, readErr := conn.Read(first[:])
+	_ = conn.Close()
+
+	if n == 1 && first[0] >= 32 && first[0] < 127 {
+		return e.connectPlain()
+	}
+	if n == 0 && readErr != nil && !isNetTimeout(readErr) {
+		return fmt.Errorf("SMTP dial: %w", readErr)
+	}
+
+	err = e.connectWithSSL()
+	if err != nil && isNetTimeout(readErr) && peerSpokePlainSMTP(err) {
+		return e.connectPlain()
+	}
+	return err
+}
+
+func isNetTimeout(err error) bool {
+	var ne net.Error
+	return err != nil && errors.As(err, &ne) && ne.Timeout()
+}
+
+func peerSpokePlainSMTP(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "first record does not look like a TLS handshake")
 }
 
 // Disconnect closes the SMTP connection
