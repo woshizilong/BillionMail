@@ -21,9 +21,9 @@ jobs:
       run:
         working-directory: core
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: core/go.mod
           cache-dependency-path: core/go.sum
@@ -41,7 +41,7 @@ jobs:
           file "billionmail-${GOARCH}"
           file "billionmail-${GOARCH}" | grep -E "${{ matrix.file_pattern }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: billionmail-linux-${{ matrix.goarch }}-${{ github.sha }}
           path: core/billionmail-${{ matrix.goarch }}
