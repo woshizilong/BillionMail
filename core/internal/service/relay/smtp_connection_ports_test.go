@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"net/smtp"
+	"os"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,10 +23,13 @@ import (
 	"time"
 
 	relayapi "billionmail-core/api/relay/v1"
+	"billionmail-core/internal/consts"
 	relayctrl "billionmail-core/internal/controller/relay"
 	"billionmail-core/internal/service/mail_service"
 	"billionmail-core/internal/service/public"
 	"billionmail-core/internal/service/relay"
+	_ "github.com/gogf/gf/contrib/drivers/pgsql/v2"
+	"github.com/gogf/gf/v2/database/gdb"
 )
 
 const (
@@ -260,64 +264,159 @@ func TestSmtpConnectionPortModes(t *testing.T) {
 		}
 	})
 
-	t.Run("controller 2465", func(t *testing.T) {
-		start := time.Now()
-		type out struct {
-			res   *relayapi.TestSmtpConnectionRes
-			err   error
-			panic any
+	t.Run("controller 2465 error", func(t *testing.T) {
+		// Failure returns before WriteLog, with no gdb config installed.
+		if err := implicit2465.err; err != nil {
+			t.Fatal(err)
 		}
-		ch := make(chan out, 1)
-		go func() {
-			defer func() {
-				if rec := recover(); rec != nil {
-					ch <- out{panic: rec}
-				}
-			}()
-			c := &relayctrl.ControllerV1{}
-			res, err := c.TestSmtpConnection(context.Background(), &relayapi.TestSmtpConnectionReq{
-				RelayHost:    "127.0.0.1",
-				RelayPort:    "2465",
-				AuthUser:     fixtureUser,
-				AuthPassword: fixturePass,
-			})
-			ch <- out{res: res, err: err}
-		}()
-		select {
-		case got := <-ch:
-			elapsed := time.Since(start)
-			if got.panic != nil {
-				// WriteLog runs only after TestSmtpConnection returns success,
-				// and it panics when this process has no database config.
-				fmt.Printf("CASE controller port=2465 elapsed=%s hung=false smtp_reached_success_path=true panic=%v\n", elapsed.Round(time.Millisecond), got.panic)
-				if !strings.Contains(fmt.Sprint(got.panic), "database") {
-					t.Fatalf("unexpected controller panic after %s: %v", elapsed, got.panic)
-				}
-				if elapsed > 5*time.Second {
-					t.Fatalf("controller reached the post-connect log only after %s", elapsed)
-				}
-				return
-			}
-			msg := ""
-			success := false
-			if got.res != nil {
-				msg = got.res.Msg
-				success = got.res.Success
-			}
-			fmt.Printf("CASE controller port=2465 elapsed=%s hung=false success=%v err=%v msg=%s\n", elapsed.Round(time.Millisecond), success, got.err, msg)
-			if got.err != nil || got.res == nil || !got.res.Success {
-				t.Fatalf("controller TestSmtpConnection should succeed, elapsed=%s err=%v res=%+v", elapsed, got.err, got.res)
-			}
-			if elapsed > 5*time.Second {
-				t.Fatalf("controller took %s", elapsed)
-			}
-		case <-time.After(8 * time.Second):
-			fmt.Printf("CASE controller port=2465 elapsed=%s hung=true\n", time.Since(start).Round(time.Millisecond))
+		got, hung, elapsed := callController(t, 8*time.Second, &relayapi.TestSmtpConnectionReq{
+			RelayHost:    "127.0.0.1",
+			RelayPort:    "2465",
+			AuthUser:     fixtureUser,
+			AuthPassword: "wrong-pass",
+		})
+		if hung {
 			if implicit2465.srv != nil {
 				implicit2465.srv.closeConns()
 			}
-			t.Fatal("controller TestSmtpConnection hung")
+			t.Fatal("controller error path hung")
 		}
+		msg, success, auth, connMs := controllerFields(got.res)
+		fmt.Printf("CASE controller port=2465 path=error elapsed=%s hung=%v success=%v panic=%v err=%v msg=%q auth=%q connMs=%d\n",
+			elapsed.Round(time.Millisecond), hung, success, got.panic, got.err, msg, auth, connMs)
+		if got.panic != nil || got.err != nil || got.res == nil || got.res.Success {
+			t.Fatalf("controller error path should return success=false without panic, got %+v panic=%v err=%v", got.res, got.panic, got.err)
+		}
+		if !strings.Contains(msg, "535") {
+			t.Fatalf("controller error text = %q", msg)
+		}
+	})
+
+	t.Run("controller 2465 success", func(t *testing.T) {
+		// gdb.SetConfig makes g.DB() skip the missing-config panic. The node is unreachable.
+		// This checks the controller function's return value, not an HTTP response body.
+		if err := implicit2465.err; err != nil {
+			t.Fatal(err)
+		}
+		installUnreachableTestDB(t)
+		got, hung, elapsed := callController(t, 8*time.Second, &relayapi.TestSmtpConnectionReq{
+			RelayHost:    "127.0.0.1",
+			RelayPort:    "2465",
+			AuthUser:     fixtureUser,
+			AuthPassword: fixturePass,
+		})
+		if hung {
+			if implicit2465.srv != nil {
+				implicit2465.srv.closeConns()
+			}
+			t.Fatal("controller success path hung")
+		}
+		msg, success, auth, connMs := controllerFields(got.res)
+		fmt.Printf("CASE controller port=2465 path=success elapsed=%s hung=%v success=%v panic=%v err=%v msg=%q auth=%q connMs=%d code=%d\n",
+			elapsed.Round(time.Millisecond), hung, success, got.panic, got.err, msg, auth, connMs, controllerCode(got.res))
+		if got.panic != nil || got.err != nil || got.res == nil || !got.res.Success {
+			t.Fatalf("controller success path should return success=true without panic, got %+v panic=%v err=%v", got.res, got.panic, got.err)
+		}
+		if msg != "The SMTP connection test was successful" {
+			t.Fatalf("controller success message = %q", msg)
+		}
+		if auth != "Authentication succeeded." {
+			t.Fatalf("controller auth status = %q", auth)
+		}
+		logErr := public.WriteLog(context.Background(), public.LogParams{
+			Type: consts.LOGTYPE.SMTP,
+			Log:  "smtp test connection probe",
+			Data: "probe",
+		})
+		fmt.Printf("CASE controller writeLog InsertIgnore err=%v\n", logErr)
+		if logErr == nil {
+			t.Fatal("expected WriteLog/InsertIgnore to fail against the unreachable database node")
+		}
+	})
+}
+
+type controllerCall struct {
+	res   *relayapi.TestSmtpConnectionRes
+	err   error
+	panic any
+}
+
+func callController(t *testing.T, limit time.Duration, req *relayapi.TestSmtpConnectionReq) (controllerCall, bool, time.Duration) {
+	t.Helper()
+	start := time.Now()
+	ch := make(chan controllerCall, 1)
+	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				ch <- controllerCall{panic: rec}
+			}
+		}()
+		c := &relayctrl.ControllerV1{}
+		res, err := c.TestSmtpConnection(context.Background(), req)
+		ch <- controllerCall{res: res, err: err}
+	}()
+	select {
+	case got := <-ch:
+		return got, false, time.Since(start)
+	case <-time.After(limit):
+		return controllerCall{}, true, time.Since(start)
+	}
+}
+
+func controllerFields(res *relayapi.TestSmtpConnectionRes) (msg string, success bool, auth string, connMs int64) {
+	if res == nil {
+		return "", false, "", 0
+	}
+	return res.Msg, res.Success, res.Data.AuthStatus, res.Data.ConnectionTime
+}
+
+func controllerCode(res *relayapi.TestSmtpConnectionRes) int {
+	if res == nil {
+		return 0
+	}
+	return res.Code
+}
+
+// installUnreachableTestDB sets gdb's default group to a PostgreSQL node on
+// 127.0.0.1:1. That is enough for g.DB() to get past the missing-config panic.
+// The previous package configuration is restored when the test ends.
+func installUnreachableTestDB(t *testing.T) {
+	t.Helper()
+	prev := gdb.GetAllConfig()
+	prevGroup := gdb.GetDefaultGroup()
+	saved := make(gdb.Config, len(prev))
+	for group, nodes := range prev {
+		saved[group] = append(gdb.ConfigGroup(nil), nodes...)
+	}
+	err := gdb.SetConfig(gdb.Config{
+		gdb.DefaultGroupName: gdb.ConfigGroup{
+			{
+				Type:        "pgsql",
+				Host:        "127.0.0.1",
+				Port:        "1",
+				User:        "nobody",
+				Pass:        "nobody",
+				Name:        "none",
+				Role:        gdb.RoleMaster,
+				ExecTimeout: 2 * time.Second,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("gdb.SetConfig: %v", err)
+	}
+	t.Cleanup(func() {
+		var restoreErr error
+		if len(saved) == 0 {
+			restoreErr = gdb.SetConfig(gdb.Config{})
+		} else {
+			restoreErr = gdb.SetConfig(saved)
+		}
+		gdb.SetDefaultGroup(prevGroup)
+		if restoreErr != nil {
+			t.Errorf("restore gdb config: %v", restoreErr)
+		}
+		_ = os.RemoveAll(public.AbsPath("../logs/core/operation_log"))
 	})
 }
 
