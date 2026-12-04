@@ -1,0 +1,48 @@
+name: build-core
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goarch: amd64
+            file_pattern: "x86-64,"
+          - goarch: arm64
+            file_pattern: "ARM|aarch64"
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+
+      - name: Build
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          rm -f "billionmail-${GOARCH}"
+          go build -ldflags="-s -w" -o "billionmail-${GOARCH}" main.go
+          test -f "billionmail-${GOARCH}"
+          file "billionmail-${GOARCH}"
+          file "billionmail-${GOARCH}" | grep -E "${{ matrix.file_pattern }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: billionmail-linux-${{ matrix.goarch }}-${{ github.sha }}
+          path: core/billionmail-${{ matrix.goarch }}
+          if-no-files-found: error
