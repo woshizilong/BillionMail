@@ -10,17 +10,20 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
 	"net/smtp"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	relayapi "billionmail-core/api/relay/v1"
 	relayctrl "billionmail-core/internal/controller/relay"
+	"billionmail-core/internal/service/mail_service"
 	"billionmail-core/internal/service/public"
 	"billionmail-core/internal/service/relay"
 )
@@ -41,7 +44,10 @@ func cacheEnglish() {
 func TestStdlibSMTPDialHangsOnImplicitTLS(t *testing.T) {
 	cacheEnglish()
 	cert := newTestCert(t)
-	srv := startSMTPServer(t, "127.0.0.1:2466", modeImplicit, cert, 0)
+	srv, err := startSMTPServer("127.0.0.1:2466", modeImplicit, cert, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer srv.close()
 
 	start := time.Now()
@@ -69,17 +75,41 @@ func TestStdlibSMTPDialHangsOnImplicitTLS(t *testing.T) {
 	}
 }
 
+func TestOpenListenerErrorDoesNotStopCaller(t *testing.T) {
+	cert := newTestCert(t)
+	redir := &portRedirect{}
+	first := openListener(cert, redir, "2465", modePlain, 0)
+	if first.err != nil {
+		t.Fatal(first.err)
+	}
+	defer first.close()
+	second := openListener(cert, redir, "2465", modePlain, 0)
+	if second.err == nil {
+		second.close()
+		t.Fatal("second bind of 2465 should fail and return")
+	}
+	fmt.Printf("BIND logical=2465 via=failed-isolated err=%v\n", second.err)
+}
+
 func TestSmtpConnectionPortModes(t *testing.T) {
 	cacheEnglish()
 	cert := newTestCert(t)
-	implicit465 := startSMTPServer(t, "127.0.0.1:465", modeImplicit, cert, 0)
-	starttls587 := startSMTPServer(t, "127.0.0.1:587", modeStartTLS, cert, 0)
-	plain25 := startSMTPServer(t, "127.0.0.1:25", modePlain, cert, 0)
-	implicit2465 := startSMTPServer(t, "127.0.0.1:2465", modeImplicit, cert, 0)
-	plain2525 := startSMTPServer(t, "127.0.0.1:2525", modePlain, cert, 0)
-	delayed := startSMTPServer(t, "127.0.0.1:2530", modePlain, cert, 1500*time.Millisecond)
-	silent := startSMTPServer(t, "127.0.0.1:2448", modeSilent, cert, 0)
-	blackhole := startSMTPServer(t, "127.0.0.1:2449", modeBlackhole, cert, 0)
+	// Client Port stays "25" / "465" / "587" so those protocol branches run.
+	// If this process cannot bind those ports, the listener moves to a high
+	// port and the dial hook follows it. One bind failure does not stop the
+	// rest of the matrix.
+	redir := &portRedirect{}
+	mail_service.SetTestDialAddress(redir.hook)
+	t.Cleanup(func() { mail_service.SetTestDialAddress(nil) })
+
+	implicit465 := openListener(cert, redir, "465", modeImplicit, 0)
+	starttls587 := openListener(cert, redir, "587", modeStartTLS, 0)
+	plain25 := openListener(cert, redir, "25", modePlain, 0)
+	implicit2465 := openListener(cert, redir, "2465", modeImplicit, 0)
+	plain2525 := openListener(cert, redir, "2525", modePlain, 0)
+	delayed := openListener(cert, redir, "2530", modePlain, 1500*time.Millisecond)
+	silent := openListener(cert, redir, "2448", modeSilent, 0)
+	blackhole := openListener(cert, redir, "2449", modeBlackhole, 0)
 	defer func() {
 		implicit465.close()
 		starttls587.close()
@@ -92,35 +122,50 @@ func TestSmtpConnectionPortModes(t *testing.T) {
 	}()
 
 	t.Run("465 implicit tls succeeds", func(t *testing.T) {
-		res, hung, elapsed := runTest(t, 5*time.Second, implicit465, "465", fixtureUser, fixturePass)
+		if err := implicit465.err; err != nil {
+			t.Fatal(err)
+		}
+		res, hung, elapsed := runTest(t, 5*time.Second, implicit465.srv, "465", fixtureUser, fixturePass)
 		if hung || res == nil || !res.Success {
 			t.Fatalf("port 465 implicit TLS should succeed quickly, hung=%v elapsed=%s res=%+v", hung, elapsed, res)
 		}
 	})
 
 	t.Run("587 starttls succeeds", func(t *testing.T) {
-		res, hung, elapsed := runTest(t, 5*time.Second, starttls587, "587", fixtureUser, fixturePass)
+		if err := starttls587.err; err != nil {
+			t.Fatal(err)
+		}
+		res, hung, elapsed := runTest(t, 5*time.Second, starttls587.srv, "587", fixtureUser, fixturePass)
 		if hung || res == nil || !res.Success {
 			t.Fatalf("port 587 STARTTLS should succeed quickly, hung=%v elapsed=%s res=%+v", hung, elapsed, res)
 		}
 	})
 
 	t.Run("25 plaintext succeeds", func(t *testing.T) {
-		res, hung, elapsed := runTest(t, 5*time.Second, plain25, "25", fixtureUser, fixturePass)
+		if err := plain25.err; err != nil {
+			t.Fatal(err)
+		}
+		res, hung, elapsed := runTest(t, 5*time.Second, plain25.srv, "25", fixtureUser, fixturePass)
 		if hung || res == nil || !res.Success {
 			t.Fatalf("port 25 plaintext should succeed quickly, hung=%v elapsed=%s res=%+v", hung, elapsed, res)
 		}
 	})
 
 	t.Run("2525 plaintext succeeds", func(t *testing.T) {
-		res, hung, elapsed := runTest(t, 5*time.Second, plain2525, "2525", fixtureUser, fixturePass)
+		if err := plain2525.err; err != nil {
+			t.Fatal(err)
+		}
+		res, hung, elapsed := runTest(t, 5*time.Second, plain2525.srv, "2525", fixtureUser, fixturePass)
 		if hung || res == nil || !res.Success {
 			t.Fatalf("plaintext on a non-standard port should still succeed, hung=%v elapsed=%s res=%+v", hung, elapsed, res)
 		}
 	})
 
 	t.Run("2465 implicit tls", func(t *testing.T) {
-		res, hung, elapsed := runTest(t, 5*time.Second, implicit2465, "2465", fixtureUser, fixturePass)
+		if err := implicit2465.err; err != nil {
+			t.Fatal(err)
+		}
+		res, hung, elapsed := runTest(t, 5*time.Second, implicit2465.srv, "2465", fixtureUser, fixturePass)
 		if hung || res == nil || !res.Success {
 			t.Fatalf("port 2465 implicit TLS should succeed within 5s, hung=%v elapsed=%s res=%+v", hung, elapsed, res)
 		}
@@ -130,7 +175,10 @@ func TestSmtpConnectionPortModes(t *testing.T) {
 	})
 
 	t.Run("2465 bad auth", func(t *testing.T) {
-		res, hung, elapsed := runTest(t, 5*time.Second, implicit2465, "2465", fixtureUser, "wrong-pass")
+		if err := implicit2465.err; err != nil {
+			t.Fatal(err)
+		}
+		res, hung, elapsed := runTest(t, 5*time.Second, implicit2465.srv, "2465", fixtureUser, "wrong-pass")
 		if hung || res == nil || res.Success {
 			t.Fatalf("bad auth on 2465 should be a fast error, hung=%v elapsed=%s res=%+v", hung, elapsed, res)
 		}
@@ -151,9 +199,12 @@ func TestSmtpConnectionPortModes(t *testing.T) {
 
 	t.Run("465 against plaintext is a tls error", func(t *testing.T) {
 		implicit465.close()
-		plainOn465 := startSMTPServer(t, "127.0.0.1:465", modePlain, cert, 0)
+		plainOn465 := openListener(cert, redir, "465", modePlain, 0)
+		if plainOn465.err != nil {
+			t.Fatal(plainOn465.err)
+		}
 		defer plainOn465.close()
-		res, hung, elapsed := runTest(t, 5*time.Second, plainOn465, "465", fixtureUser, fixturePass)
+		res, hung, elapsed := runTest(t, 5*time.Second, plainOn465.srv, "465", fixtureUser, fixturePass)
 		if hung || res == nil || res.Success {
 			t.Fatalf("port 465 must stay implicit TLS and fail against plaintext, hung=%v elapsed=%s res=%+v", hung, elapsed, res)
 		}
@@ -164,14 +215,20 @@ func TestSmtpConnectionPortModes(t *testing.T) {
 	})
 
 	t.Run("delayed plaintext banner still succeeds", func(t *testing.T) {
-		res, hung, elapsed := runTest(t, 8*time.Second, delayed, "2530", fixtureUser, fixturePass)
+		if err := delayed.err; err != nil {
+			t.Fatal(err)
+		}
+		res, hung, elapsed := runTest(t, 8*time.Second, delayed.srv, "2530", fixtureUser, fixturePass)
 		if hung || res == nil || !res.Success {
 			t.Fatalf("slow plaintext banner should fall back to plaintext and succeed, hung=%v elapsed=%s res=%+v", hung, elapsed, res)
 		}
 	})
 
 	t.Run("silent nonstandard port errors", func(t *testing.T) {
-		res, hung, elapsed := runTest(t, 15*time.Second, silent, "2448", fixtureUser, fixturePass)
+		if err := silent.err; err != nil {
+			t.Fatal(err)
+		}
+		res, hung, elapsed := runTest(t, 15*time.Second, silent.srv, "2448", fixtureUser, fixturePass)
 		if hung || res == nil || res.Success {
 			t.Fatalf("silent peer should return an error, not hang, hung=%v elapsed=%s res=%+v", hung, elapsed, res)
 		}
@@ -181,7 +238,10 @@ func TestSmtpConnectionPortModes(t *testing.T) {
 	})
 
 	t.Run("blackhole nonstandard port errors", func(t *testing.T) {
-		res, hung, elapsed := runTest(t, 15*time.Second, blackhole, "2449", fixtureUser, fixturePass)
+		if err := blackhole.err; err != nil {
+			t.Fatal(err)
+		}
+		res, hung, elapsed := runTest(t, 15*time.Second, blackhole.srv, "2449", fixtureUser, fixturePass)
 		if hung || res == nil || res.Success {
 			t.Fatalf("blackhole peer should return an error, not hang, hung=%v elapsed=%s res=%+v", hung, elapsed, res)
 		}
@@ -189,9 +249,12 @@ func TestSmtpConnectionPortModes(t *testing.T) {
 
 	t.Run("587 against implicit tls does not succeed", func(t *testing.T) {
 		starttls587.close()
-		implicit587 := startSMTPServer(t, "127.0.0.1:587", modeImplicit, cert, 0)
+		implicit587 := openListener(cert, redir, "587", modeImplicit, 0)
+		if implicit587.err != nil {
+			t.Fatal(implicit587.err)
+		}
 		defer implicit587.close()
-		res, hung, elapsed := runTest(t, 15*time.Second, implicit587, "587", fixtureUser, fixturePass)
+		res, hung, elapsed := runTest(t, 15*time.Second, implicit587.srv, "587", fixtureUser, fixturePass)
 		if hung || res == nil || res.Success {
 			t.Fatalf("port 587 must stay STARTTLS and return an error against implicit TLS, hung=%v elapsed=%s res=%+v", hung, elapsed, res)
 		}
@@ -250,7 +313,9 @@ func TestSmtpConnectionPortModes(t *testing.T) {
 			}
 		case <-time.After(8 * time.Second):
 			fmt.Printf("CASE controller port=2465 elapsed=%s hung=true\n", time.Since(start).Round(time.Millisecond))
-			implicit2465.closeConns()
+			if implicit2465.srv != nil {
+				implicit2465.srv.closeConns()
+			}
 			t.Fatal("controller TestSmtpConnection hung")
 		}
 	})
@@ -313,8 +378,93 @@ type smtpServer struct {
 	once  sync.Once
 }
 
-func startSMTPServer(t *testing.T, addr, mode string, cert tls.Certificate, delay time.Duration) *smtpServer {
-	t.Helper()
+// listenerResult is one fixture. err is set when it could not be started.
+// A failure here is reported by the subtest that needs it, not by the parent.
+type listenerResult struct {
+	srv *smtpServer
+	err error
+}
+
+func (r listenerResult) close() {
+	if r.srv != nil {
+		r.srv.close()
+	}
+}
+
+// portRedirect maps a protocol port string onto the address that was actually
+// bound. The client still passes Port "25", "465", or "587".
+type portRedirect struct {
+	mu sync.Mutex
+	m  map[string]string
+}
+
+func (p *portRedirect) hook(_, port string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.m == nil {
+		return ""
+	}
+	return p.m[port]
+}
+
+func (p *portRedirect) set(port, addr string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.m == nil {
+		p.m = map[string]string{}
+	}
+	p.m[port] = addr
+}
+
+func (p *portRedirect) clear(port string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.m, port)
+}
+
+func openListener(cert tls.Certificate, redir *portRedirect, logicalPort, mode string, delay time.Duration) listenerResult {
+	addr := net.JoinHostPort("127.0.0.1", logicalPort)
+	srv, err := startSMTPServer(addr, mode, cert, delay)
+	if err == nil {
+		redir.clear(logicalPort)
+		fmt.Printf("BIND logical=%s dial=%s mode=%s via=direct\n", logicalPort, srv.addr, mode)
+		return listenerResult{srv: srv}
+	}
+	if !(isPrivilegedSMTPPort(logicalPort) && isBindPermission(err)) {
+		fmt.Printf("BIND logical=%s mode=%s via=failed err=%v\n", logicalPort, mode, err)
+		return listenerResult{err: err}
+	}
+	fmt.Printf("BIND logical=%s mode=%s via=permission err=%v\n", logicalPort, mode, err)
+	srv, err = startSMTPServer("127.0.0.1:0", mode, cert, delay)
+	if err != nil {
+		fmt.Printf("BIND logical=%s mode=%s via=hook-failed err=%v\n", logicalPort, mode, err)
+		return listenerResult{err: err}
+	}
+	redir.set(logicalPort, srv.addr)
+	fmt.Printf("BIND logical=%s dial=%s mode=%s via=hook\n", logicalPort, srv.addr, mode)
+	return listenerResult{srv: srv}
+}
+
+func isPrivilegedSMTPPort(port string) bool {
+	switch port {
+	case "25", "465", "587":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBindPermission(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "permission denied")
+}
+
+func startSMTPServer(addr, mode string, cert tls.Certificate, delay time.Duration) (*smtpServer, error) {
 	tlsConf := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS12,
@@ -329,10 +479,10 @@ func startSMTPServer(t *testing.T, addr, mode string, cert tls.Certificate, dela
 		ln, err = net.Listen("tcp", addr)
 	}
 	if err != nil {
-		t.Fatalf("listen %s: %v", addr, err)
+		return nil, err
 	}
 	s := &smtpServer{
-		addr:    addr,
+		addr:    ln.Addr().String(),
 		mode:    mode,
 		delay:   delay,
 		tlsConf: tlsConf,
@@ -341,7 +491,7 @@ func startSMTPServer(t *testing.T, addr, mode string, cert tls.Certificate, dela
 		conns:   map[net.Conn]struct{}{},
 	}
 	go s.acceptLoop()
-	return s
+	return s, nil
 }
 
 func (s *smtpServer) acceptLoop() {

@@ -218,10 +218,38 @@ const (
 	smtpPlainBannerProbe = 1 * time.Second
 )
 
+// testDialAddress lets tests dial a different TCP address while Host and Port
+// stay the values that select plaintext, implicit TLS, or STARTTLS.
+// Production leaves it nil, so dialing stays host:port.
+var (
+	testDialMu      sync.Mutex
+	testDialAddress func(host, port string) string
+)
+
+// SetTestDialAddress installs that hook. Pass nil to remove it.
+// An empty return value also keeps the normal host:port dial.
+func SetTestDialAddress(fn func(host, port string) string) {
+	testDialMu.Lock()
+	testDialAddress = fn
+	testDialMu.Unlock()
+}
+
+func (e *EmailSender) dialTarget() string {
+	testDialMu.Lock()
+	fn := testDialAddress
+	testDialMu.Unlock()
+	if fn != nil {
+		if addr := fn(e.Host, e.Port); addr != "" {
+			return addr
+		}
+	}
+	return net.JoinHostPort(e.Host, e.Port)
+}
+
 // connectWithSSL establishes a secure SMTP connection
 func (e *EmailSender) connectWithSSL() error {
 	dialer := &net.Dialer{Timeout: smtpConnectTimeout}
-	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(e.Host, e.Port), &tls.Config{
+	conn, err := tls.DialWithDialer(dialer, "tcp", e.dialTarget(), &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: true,
 		ServerName:         e.SNI,
@@ -257,7 +285,7 @@ func (e *EmailSender) connectWithSSL() error {
 // Port 587 still upgrades with STARTTLS. Port 25 still uses the local auth.
 func (e *EmailSender) connectPlain() error {
 	dialer := &net.Dialer{Timeout: smtpConnectTimeout}
-	conn, err := dialer.Dial("tcp", net.JoinHostPort(e.Host, e.Port))
+	conn, err := dialer.Dial("tcp", e.dialTarget())
 	if err != nil {
 		return fmt.Errorf("SMTP dial: %w", err)
 	}
@@ -309,7 +337,7 @@ func (e *EmailSender) connectPlain() error {
 // the banner is not a handshake, and we fall back to plaintext.
 func (e *EmailSender) connectImplicitOrPlain() error {
 	dialer := &net.Dialer{Timeout: smtpConnectTimeout}
-	conn, err := dialer.Dial("tcp", net.JoinHostPort(e.Host, e.Port))
+	conn, err := dialer.Dial("tcp", e.dialTarget())
 	if err != nil {
 		return fmt.Errorf("SMTP dial: %w", err)
 	}
