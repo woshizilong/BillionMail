@@ -238,3 +238,43 @@ func TestJWTCustomClaims_Struct(t *testing.T) {
 	assert.Equal(t, []string{"admin", "user"}, claims.Roles)
 	assert.True(t, claims.ApiToken)
 }
+
+func TestIsPublicAuthBypassPath(t *testing.T) {
+	expected := []string{
+		"/api/login",
+		"/api/aapanel/sso",
+		"/api/refresh-token",
+		"/api/get_validate_code",
+		"/api/languages/get",
+		"/api/languages/set",
+		"/api/unsubscribe",
+		"/api/unsubscribe_new",
+		"/api/unsubscribe/user_group",
+		"/api/batch_mail/api/send",
+		"/api/batch_mail/api/batch_send",
+		"/api/subscribe/submit",
+		"/api/subscribe/confirm",
+	}
+
+	for _, path := range expected {
+		assert.True(t, IsPublicAuthBypassPath(path), "expected %s to bypass auth", path)
+	}
+
+	protected := []string{
+		"",
+		"/",
+		"/api/domains/list",
+		"/api/account/list",
+		"/api/settings/get_system_config",
+		"/api/login/extra",
+		"/api/aapanel/sso/extra",
+	}
+	for _, path := range protected {
+		assert.False(t, IsPublicAuthBypassPath(path), "expected %s to require auth", path)
+	}
+
+	paths := PublicAuthBypassPaths()
+	assert.Len(t, paths, len(expected))
+	paths[0] = "/api/mutated"
+	assert.False(t, IsPublicAuthBypassPath("/api/mutated"), "PublicAuthBypassPaths must return a defensive copy")
+}

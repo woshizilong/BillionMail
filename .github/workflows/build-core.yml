@@ -46,3 +46,19 @@ jobs:
           name: billionmail-linux-${{ matrix.goarch }}-${{ github.sha }}
           path: core/billionmail-${{ matrix.goarch }}
           if-no-files-found: error
+
+  test-go:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+
+      - name: Test
+        run: go test -count=1 -short ./internal/...
