@@ -1,18 +1,33 @@
 package middlewares
 
 import (
+	"billionmail-core/internal/service/rbac"
+	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io"
+	"net/http"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/gogf/gf/v2/frame/g"
+	"github.com/gogf/gf/v2/net/ghttp"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPathToRouteInfo(t *testing.T) {
 	tests := []struct {
-		name             string
-		path             string
-		wantModule       string
-		wantAction       string
-		wantResource     string
+		name         string
+		path         string
+		wantModule   string
+		wantAction   string
+		wantResource string
 	}{
 		// Standard CRUD operations
 		{"domains list", "/api/domains/list", "domains", "read", "domains"},
@@ -61,5 +76,151 @@ func TestPathToRouteInfo(t *testing.T) {
 			assert.Equal(t, tt.wantAction, action, "action")
 			assert.Equal(t, tt.wantResource, resource, "resource")
 		})
+	}
+}
+
+func TestAuthMiddlewareChain_PublicBypassParity(t *testing.T) {
+	jwtSvc := &rbac.JWTService{
+		Secret:        "test-auth-bypass-secret",
+		AccessExpiry:  time.Hour,
+		RefreshExpiry: 24 * time.Hour,
+	}
+	rbacMw := &RBACMiddleware{}
+
+	s := g.Server("test-auth-bypass-parity")
+	s.SetAddr("127.0.0.1:0")
+	s.SetAccessLogEnabled(false)
+	s.SetErrorLogEnabled(false)
+	s.SetDumpRouterMap(false)
+
+	bypassPaths := rbac.PublicAuthBypassPaths()
+	require.NotEmpty(t, bypassPaths)
+
+	s.Group("/api", func(group *ghttp.RouterGroup) {
+		group.Middleware(jwtSvc.JWTAuthMiddleware)
+		group.Middleware(rbacMw.PermissionCheck)
+
+		for _, fullPath := range bypassPaths {
+			relPath := strings.TrimPrefix(fullPath, "/api")
+			group.ALL(relPath, func(r *ghttp.Request) {
+				r.Response.WriteStatus(http.StatusOK, "reached-handler")
+			})
+		}
+
+		group.GET("/domains/list", func(r *ghttp.Request) {
+			r.Response.WriteStatus(http.StatusOK, "reached-handler")
+		})
+	})
+
+	require.NoError(t, s.Start())
+	defer func() {
+		_ = s.Shutdown()
+	}()
+
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", s.GetListenedPort())
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	for _, path := range bypassPaths {
+		t.Run("bypass "+path, func(t *testing.T) {
+			resp, err := client.Post(baseURL+path, "application/json", nil)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+
+			assert.Equal(t, http.StatusOK, resp.StatusCode, "unauthenticated request to %s should pass both JWT and RBAC middlewares", path)
+			assert.Equal(t, "reached-handler", string(body), "request to %s was blocked before reaching handler", path)
+		})
+	}
+
+	t.Run("protected route rejected without token", func(t *testing.T) {
+		resp, err := client.Get(baseURL + "/api/domains/list")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		rawBody, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+
+		assert.NotEqual(t, "reached-handler", string(rawBody))
+		var body struct {
+			Code int `json:"code"`
+		}
+		require.NoError(t, json.Unmarshal(rawBody, &body))
+		assert.Equal(t, 401, body.Code)
+	})
+}
+
+func TestNoHardcodedAuthBypassPathsInMiddleware(t *testing.T) {
+	targets := []struct {
+		file     string
+		funcName string
+	}{
+		{file: filepath.Join("..", "rbac", "jwt.go"), funcName: "JWTAuthMiddleware"},
+		{file: "rbac.go", funcName: "PermissionCheck"},
+	}
+
+	fset := token.NewFileSet()
+	for _, target := range targets {
+		f, err := parser.ParseFile(fset, target.file, nil, 0)
+		require.NoError(t, err)
+
+		var fnDecl *ast.FuncDecl
+		for _, decl := range f.Decls {
+			if fd, ok := decl.(*ast.FuncDecl); ok && fd.Name.Name == target.funcName {
+				fnDecl = fd
+				break
+			}
+		}
+		require.NotNil(t, fnDecl, "could not find %s in %s", target.funcName, target.file)
+
+		usesSharedHelper := false
+		ast.Inspect(fnDecl.Body, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.CallExpr:
+				switch fun := node.Fun.(type) {
+				case *ast.Ident:
+					if fun.Name == "IsPublicAuthBypassPath" {
+						usesSharedHelper = true
+					}
+				case *ast.SelectorExpr:
+					if fun.Sel.Name == "IsPublicAuthBypassPath" {
+						usesSharedHelper = true
+					}
+				}
+			case *ast.BinaryExpr:
+				if node.Op == token.EQL || node.Op == token.NEQ {
+					for _, side := range []ast.Expr{node.X, node.Y} {
+						if lit, ok := side.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+							if val, err := strconv.Unquote(lit.Value); err == nil && strings.HasPrefix(val, "/api/") {
+								t.Errorf(
+									"%s:%s hardcodes API path %q; register bypass routes in rbac.publicAuthBypassPaths and call rbac.IsPublicAuthBypassPath instead",
+									target.file, target.funcName, val,
+								)
+							}
+						}
+					}
+				}
+			case *ast.CaseClause:
+				for _, expr := range node.List {
+					if lit, ok := expr.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						if val, err := strconv.Unquote(lit.Value); err == nil && strings.HasPrefix(val, "/api/") {
+							t.Errorf(
+								"%s:%s hardcodes API path %q in switch case; register bypass routes in rbac.publicAuthBypassPaths and call rbac.IsPublicAuthBypassPath instead",
+								target.file, target.funcName, val,
+							)
+						}
+					}
+				}
+			}
+			return true
+		})
+
+		assert.True(
+			t,
+			usesSharedHelper,
+			"%s:%s must call rbac.IsPublicAuthBypassPath so JWTAuthMiddleware and RBACMiddleware.PermissionCheck share one bypass list",
+			target.file, target.funcName,
+		)
 	}
 }

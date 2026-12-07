@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/gogf/gf/v2/util/gconv"
+	"sort"
 	"strings"
 	"time"
 
@@ -185,22 +186,44 @@ func (s *JWTService) IsTokenBlacklisted(token *JWTCustomClaims) bool {
 	return exists > 0
 }
 
+// publicAuthBypassPaths is the single source of truth for API paths that bypass
+// both JWT authentication and RBAC permission checks.
+var publicAuthBypassPaths = map[string]struct{}{
+	"/api/login":                     {},
+	"/api/aapanel/sso":               {},
+	"/api/refresh-token":             {},
+	"/api/get_validate_code":         {},
+	"/api/languages/get":             {},
+	"/api/languages/set":             {},
+	"/api/unsubscribe":               {},
+	"/api/unsubscribe_new":           {},
+	"/api/unsubscribe/user_group":    {},
+	"/api/batch_mail/api/send":       {},
+	"/api/batch_mail/api/batch_send": {},
+	"/api/subscribe/submit":          {},
+	"/api/subscribe/confirm":         {},
+}
+
+// IsPublicAuthBypassPath reports whether path bypasses both JWT authentication and RBAC permission checks.
+func IsPublicAuthBypassPath(path string) bool {
+	_, ok := publicAuthBypassPaths[path]
+	return ok
+}
+
+// PublicAuthBypassPaths returns a sorted copy of all API paths that bypass JWT authentication and RBAC checks.
+func PublicAuthBypassPaths() []string {
+	paths := make([]string, 0, len(publicAuthBypassPaths))
+	for p := range publicAuthBypassPaths {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	return paths
+}
+
 // JWTAuthMiddleware provides JWT authentication middleware
 func (s *JWTService) JWTAuthMiddleware(r *ghttp.Request) {
 	// Skip authentication for login and refresh token endpoints
-	if r.URL.Path == "/api/login" ||
-		r.URL.Path == "/api/aapanel/sso" ||
-		r.URL.Path == "/api/refresh-token" ||
-		r.URL.Path == "/api/unsubscribe/user_group" ||
-		r.URL.Path == "/api/get_validate_code" ||
-		r.URL.Path == "/api/unsubscribe" ||
-		r.URL.Path == "/api/unsubscribe_new" ||
-		r.URL.Path == "/api/languages/set" ||
-		r.URL.Path == "/api/languages/get" ||
-		r.URL.Path == "/api/batch_mail/api/send" ||
-		r.URL.Path == "/api/batch_mail/api/batch_send" ||
-		r.URL.Path == "/api/subscribe/submit" ||
-		r.URL.Path == "/api/subscribe/confirm" {
+	if IsPublicAuthBypassPath(r.URL.Path) {
 		r.Middleware.Next()
 		return
 	}
